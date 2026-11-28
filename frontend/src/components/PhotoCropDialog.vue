@@ -50,6 +50,7 @@ const emit = defineEmits(["done", "cancel"]);
 
 const RATIO = 3 / 2; // la tarjeta del menú y la foto de Uber Eats son 3:2
 const OUT_W = 1200; // ancho de la foto guardada (1200×800), suficiente para Uber Eats
+const MIN_W = 480; // Uber Eats rechaza fotos con menos de 320 px por lado: con 3:2 son 480×320
 const MAX_CHARS = 250_000; // peso máximo del resultado (~185 KB de imagen; el servidor acepta hasta 300 KB)
 const MAX_INPUT = 25 * 1024 * 1024;
 
@@ -148,7 +149,8 @@ function render(w) {
 // WebP (lo acepta Uber Eats y pesa menos); si el navegador no sabe crearlo, devuelve PNG y se usa JPEG.
 // Baja la calidad y luego el tamaño hasta que quepa en MAX_CHARS.
 function compress() {
-  let w = Math.round(Math.min(OUT_W, fw.value / s.value)); // nunca agrandar más allá de los pixeles de la foto
+  // No se agranda más allá de los pixeles de la foto, salvo lo justo para llegar al mínimo de Uber Eats
+  let w = Math.round(Math.max(MIN_W, Math.min(OUT_W, fw.value / s.value)));
   for (let round = 0; round < 4; round++) {
     const canvas = render(w);
     for (const q of [0.85, 0.78, 0.7, 0.62, 0.55]) {
@@ -156,7 +158,7 @@ function compress() {
       if (!url.startsWith("data:image/webp")) url = canvas.toDataURL("image/jpeg", q);
       if (url.length <= MAX_CHARS) return url;
     }
-    w = Math.round(w * 0.85);
+    w = Math.max(MIN_W, Math.round(w * 0.85));
   }
   throw new Error("La imagen sigue siendo muy pesada. Prueba con una más sencilla.");
 }

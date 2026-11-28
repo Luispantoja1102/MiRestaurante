@@ -267,7 +267,9 @@ const uberReadyTime = handle('Error al cambiar la hora de listo', async (req, re
   const order = await loadAccepted(req, res);
   if (!order) return null;
   const ext = order.external;
-  if (ext.state !== 'accepted' || !['pending', 'preparing'].includes(order.status) || ext.readyNotifiedAt) return res.status(400).send('Este pedido ya no admite cambiar la hora de listo');
+  // Uber solo lo permite con el pedido aceptado, sin marcar listo y antes de que el repartidor vaya en camino al local
+  const onTheWay = ext.courier?.status && ext.courier.status !== 'SCHEDULED';
+  if (ext.state !== 'accepted' || !['pending', 'preparing'].includes(order.status) || ext.readyNotifiedAt || onTheWay) return res.status(400).send('Este pedido ya no admite cambiar la hora de listo');
   if (ext.readyAdjusted) return res.status(400).send(ONCE_MSG);
   const add = Number(req.body?.addMinutes);
   if (!Number.isFinite(add) || add < 1 || add > 60) return res.status(400).send('Elige entre 1 y 60 minutos');

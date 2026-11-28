@@ -350,7 +350,9 @@ function readyText(o) {
   const e = o.external;
   if (!e) return "";
   const at = e.readyAt ? new Date(e.readyAt).toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  return [e.scheduled ? "Pedido programado" : "", at && `Recogida estimada: ${at}`].filter(Boolean).join(" · ");
+  const forAt = e.scheduledFor ? new Date(e.scheduledFor).toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+  const label = forAt ? `Pedido programado para ${forAt}: revisa la hora antes de prepararlo` : e.scheduled ? "Pedido programado" : "";
+  return [label, at && `Recogida estimada: ${at}`].filter(Boolean).join(" · ");
 }
 function remaining(o) {
   const left = new Date(o.external?.deadline).getTime() - now.value;
@@ -423,7 +425,9 @@ function uberReadyText(o) {
   return e.sync ? "Avisaste a Uber que está listo, pero Uber aún lo muestra en preparación. Usa «Revisar en Uber»." : "Ya le avisaste a Uber que está listo.";
 }
 // Uber deja cambiar la hora de listo una sola vez por pedido
-const canAddPrep = (o) => canMarkReady(o) && !o.external?.readyNotifiedAt && !o.external?.readyAdjusted && o.external?.sync?.adjustReadyTime?.eligible !== false;
+const courierOnTheWay = (o) => Boolean(o.external?.courier?.status) && o.external.courier.status !== "SCHEDULED";
+const canAddPrep = (o) =>
+  canMarkReady(o) && !o.external?.readyNotifiedAt && !o.external?.readyAdjusted && !courierOnTheWay(o) && o.external?.sync?.adjustReadyTime?.eligible !== false;
 const canAskOutOfItem = (o) =>
   isLive(o) && !o.external?.readyNotifiedAt && !o.external?.askingCustomer && pickable(o).length > 0 && o.external?.sync?.outOfItem?.eligible !== false;
 // Toda acción sobre un pedido de plataforma pasa por aquí: marca «ocupado», pone el pedido actualizado en la lista y, si falla,

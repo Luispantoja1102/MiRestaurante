@@ -701,6 +701,45 @@ test('cambiar el precio: manda el monto en e5, la tasa y el motivo; valida y esp
   assert.deepEqual([uberOrder('o-adj0001').external.priceAdjust, uberOrder('o-adj0001').total], [null, 140.5]);
 });
 
+test('alergias e indicaciones llegan completas: sin recorte corto y sin perder la nota de la tienda', async () => {
+  const larga = 'Soy alérgico al cacahuate y a la nuez, por favor usen utensilios limpios y una tabla aparte. '.repeat(4).trim();
+  fulfillmentOrders['o-note001'] = fulfillment('o-note001', {
+    store_instructions: 'Entregar sin cubiertos de plástico',
+    scheduled_order_target_delivery_time_range: { start_time: '2026-12-05T20:00:00Z' },
+    carts: [
+      { special_instructions: 'Tocar el timbre', items: [{ id: 'p-1', cart_item_id: 'ci-1', title: 'Latte', quantity: { amount: 1 }, customer_request: { allergy: { allergens: ['PEANUTS'], instructions: larga } }, selected_modifier_groups: [{ selected_items: [{ id: 'm', title: 'Leche de avena', quantity: { amount: 1 }, customer_request: { special_instructions: 'tibia' } }] }] }] },
+      { special_instructions: 'Segunda bolsa aparte', items: [] },
+    ],
+  });
+  await hook(body('orders.notification', 'o-note001'));
+  const o = uberOrder('o-note001');
+  assert.ok(larga.length > 300 && o.items[0].notes.includes(larga), 'la alergia llega entera');
+  assert.match(o.items[0].notes, /\+ Leche de avena \(tibia\)/);
+  for (const parte of ['Tocar el timbre', 'Segunda bolsa aparte', 'Entregar sin cubiertos de plástico']) assert.ok(o.notes.includes(parte), parte);
+  assert.equal(new Date(o.external.scheduledFor).toISOString(), '2026-12-05T20:00:00.000Z');
+  assert.equal(o.external.scheduled, false, 'avisar la hora no cambia cómo se acepta');
+});
+
+test('segundo aviso de un pedido ya aceptado: solo se reabre si Uber lo vuelve a ofrecer', async () => {
+  const o = await acceptedNew('o-again01');
+  fulfillmentOrders['o-again01'] = fulfillment('o-again01', { state: 'ACCEPTED' });
+  await hook(body('orders.notification', 'o-again01'));
+  assert.equal(uberOrder('o-again01').external.state, 'accepted', 'un reintento del aviso no hace nada');
+
+  fulfillmentOrders['o-again01'] = fulfillment('o-again01', { state: 'OFFERED' });
+  await hook(body('orders.notification', 'o-again01'));
+  assert.deepEqual([uberOrder('o-again01').external.state, uberOrder('o-again01').external.secondRound], ['awaiting', true]);
+  const r = await api.call('PUT', `/orders/${o.id}/external/accept`, { token: cashier(), body: { prepMinutes: 10 } });
+  assert.deepEqual([r.status, r.json.external.state, r.json.paymentStatus], [200, 'accepted', 'paid']);
+});
+
+test('con el repartidor en camino ya no se cambia la hora de listo', async () => {
+  const o = await acceptedNew('o-way0001', { fulfillment_type: 'DELIVERY_BY_UBER' });
+  await courierHook('o-way0001', 'EN_ROUTE_TO_PICKUP');
+  const r = await api.call('PUT', `/orders/${o.id}/external/ready-time`, { token: cashier(), body: { addMinutes: 10 } });
+  assert.equal(r.status, 400);
+});
+
 test('pedido programado: se confirma sin cobrar y, al llegar su hora, se vuelve a aceptar', async () => {
   uberOrders['o-sched01'] = sample('o-sched01');
   await hook(body('orders.scheduled.notification', 'o-sched01'));
@@ -750,6 +789,26 @@ test('el cliente edita el pedido: se actualizan platillos e importes; uno descon
   assert.ok(o.external.editedAt);
   await hook(body('orders.customer_order_edit', 'o-no-existe'));
   assert.equal(uberOrder('o-no-existe'), undefined);
+});
+
+test('los avisos que la guía de Uber escribe en singular se atienden igual que los del openapi', async () => {
+  // pedido nuevo con el nombre de la guía
+  fulfillmentOrders['o-sing001'] = fulfillment('o-sing001');
+  await hook(body('order.notification', 'o-sing001'));
+  assert.ok(uberOrder('o-sing001'), 'order.notification crea el pedido');
+
+  // el cliente responde por un producto agotado: order.fulfillment_issues.resolved
+  await api.call('PUT', `/orders/${uberOrder('o-sing001').id}/external/accept`, { token: cashier(), body: { prepMinutes: 15 } });
+  fulfillmentOrders['o-sing001'] = fulfillment('o-sing001', {
+    carts: [{ items: [{ id: 'p-2', cart_item_id: 'ci-2', title: 'Pan dulce', quantity: { amount: 1 } }] }],
+    payment: { payment_detail: { order_total: money5(35), item_charges: { total: money5(35), price_breakdown: [{ cart_item_id: 'ci-2', unit: money5(35) }] } } },
+  });
+  await hook(body('order.fulfillment_issues.resolved', 'o-sing001'));
+  assert.deepEqual([uberOrder('o-sing001').items.map((i) => i.name), uberOrder('o-sing001').total], [['Pan dulce'], 35]);
+
+  // order.failed: cancelado por Uber
+  await hook(body('order.failed', 'o-sing001'));
+  assert.equal(uberOrder('o-sing001').status, 'cancelled');
 });
 
 test('Uber puede llamar al aviso de cancelación orders.cancelled', async () => {
@@ -1227,7 +1286,7 @@ test('tiempo de preparación de la tienda: se lee de Uber y se cambia (la ruta d
   const r = await api.call('PUT', '/integrations/uber/prep', { token: cashier(), body: { minutes: 20 } });
   assert.deepEqual([r.status, r.json.prepMinutes], [200, 20]);
   const sent = uberCalls.filter((c) => /update-store-prep-time$/.test(c.url)).pop();
-  assert.deepEqual([sent.method, JSON.parse(sent.body)], ['POST', { default_prep_time: 1200 }]);
+  assert.deepEqual([sent.method, JSON.parse(sent.body)], ['POST', { default_prep_time: 20 }], 'Uber pide minutos enteros');
   assert.equal(uberLinkDoc().prepMinutes, 20);
 
   prepFails = true;

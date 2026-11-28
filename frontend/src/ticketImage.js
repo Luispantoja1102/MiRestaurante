@@ -82,7 +82,8 @@ export async function renderReceiptImage(t, { width = BASE, logoUrl = "" } = {})
 
   const c = document.createElement("canvas");
   c.width = width;
-  c.height = S(1500 + t.items.length * 220 + (t.notes ? 200 : 0));
+  const noteChars = t.items.reduce((n, i) => n + String(i.notes || "").length, String(t.notes || "").length); // alergias e indicaciones largas
+  c.height = S(1500 + t.items.length * 220 + (t.notes ? 200 : 0) + noteChars);
   const g = c.getContext("2d");
   g.fillStyle = "#fff";
   g.fillRect(0, 0, c.width, c.height);

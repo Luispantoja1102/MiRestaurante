@@ -203,8 +203,8 @@ const setStoreStatus = (storeId, { status, pausedUntil, reason } = {}) =>
     },
   });
 
-// Tiempo de preparación de la tienda. Lo que Uber documenta es solo LEER (`avg_prep_time`, en minutos, en los datos de la
-// tienda). Para CAMBIARLO la página oficial no carga: ruta y cuerpo salen de fuentes de terceros, sin confirmar.
+// Tiempo de preparación de la tienda: se LEE de `avg_prep_time` (solo lectura). Para CAMBIARLO, soporte de Uber confirmó la
+// ruta y que va en MINUTOS enteros (nov 2026). ⚠️ No confirmaron el nombre del campo (`default_prep_time`) ni el permiso.
 // Horarios especiales (festivos, cierres). El POST reemplaza TODOS los que tenga la tienda.
 const holidayHours = (storeId) => api(`/v1/eats/stores/${encodeURIComponent(storeId)}/holiday-hours`, { scope: STORE_READ_SCOPE });
 const setHolidayHours = (storeId, holiday_hours) =>
@@ -214,7 +214,7 @@ const setPrepTime = (storeId, minutes) =>
   api(`/v1/delivery/store/${encodeURIComponent(storeId)}/update-store-prep-time`, {
     method: 'POST',
     scope: STORE_READ_SCOPE,
-    body: { default_prep_time: Math.round(Number(minutes) * 60) }, // segundos (tope 10 800 = 3 h según esas fuentes)
+    body: { default_prep_time: Math.round(Number(minutes)) }, // minutos enteros
   });
 
 /**
@@ -264,6 +264,11 @@ const utensils = (u) => {
   return include === true ? 'Con cubiertos' : include === false ? 'Sin cubiertos' : '';
 };
 
+// Uber exige mostrar completas las alergias, las indicaciones de cada producto y las del pedido: el tope es solo contra abusos
+const NOTE_MAX = 1000;
+const joinNotes = (parts) => parts.map((p) => String(p || '').trim()).filter(Boolean).join(' · ').slice(0, NOTE_MAX);
+const unique = (list) => [...new Set(list.map((t) => String(t || '').trim()).filter(Boolean))]; // la misma nota no se repite
+
 // —— Pedido en el formato nuevo (`{ order: {...} }`): los precios no van en el producto sino en `payment`, en e5 (importe × 100 000)
 const e5 = (m) => (m && Number.isFinite(Number(m.amount_e5)) ? Number(m.amount_e5) / 100_000 : null);
 const FULFILLMENT_TYPE = { DELIVERY_BY_MERCHANT: 'DELIVERY_BY_RESTAURANT', PICKUP: 'PICK_UP' }; // el resto del sistema usa los nombres de siempre
@@ -277,12 +282,12 @@ function mapFulfillmentOrder(o) {
   const carts = o.carts || [];
   const items = carts.flatMap((c) => c.items || []).map((i) => {
     const mods = (i.selected_modifier_groups || []).flatMap((g) =>
-      (g.selected_items || []).map((s) => `+ ${s.title}${s.quantity?.amount > 1 ? ` x${s.quantity.amount}` : ''}`)
+      (g.selected_items || []).map((s) => `+ ${s.title}${s.quantity?.amount > 1 ? ` x${s.quantity.amount}` : ''}${s.customer_request?.special_instructions ? ` (${s.customer_request.special_instructions})` : ''}`)
     );
     const a = i.customer_request?.allergy;
     const alerg = a ? [(a.allergens || []).map((x) => ALLERGENS[x] || String(x).toLowerCase()).join(', '), a.instructions].filter(Boolean).join(' · ') : '';
     if (alerg) allergy = true;
-    const notes = [alerg && `ALERGIA: ${alerg}`, ...mods, i.customer_request?.special_instructions].filter(Boolean).join(' · ').slice(0, 200);
+    const notes = joinNotes([alerg && `ALERGIA: ${alerg}`, ...mods, i.customer_request?.special_instructions]);
     const picked = (i.selected_modifier_groups || []).flatMap((g) => (g.selected_items || []).map((s) => ({ id: String(s.id || ''), quantity: Number(s.quantity?.amount) || 1 })));
     return { foodId: null, uberId: i.id ? String(i.id) : null, cartItemId: i.cart_item_id || null, picked, name: i.title || 'Producto', price: unitPrice.get(i.cart_item_id) ?? 0, quantity: Number(i.quantity?.amount) || 1, notes };
   });
@@ -305,7 +310,9 @@ function mapFulfillmentOrder(o) {
     type,
     readyAt: o.preparation_time?.ready_for_pickup_time ? new Date(o.preparation_time.ready_for_pickup_time) : null,
     allergy,
-    notes: [carts[0]?.special_instructions ?? o.store_instructions, single === true ? 'Con cubiertos' : single === false ? 'Sin cubiertos' : ''].filter(Boolean).join(' · ').slice(0, 200),
+    notes: joinNotes([...unique([...carts.map((c) => c.special_instructions), o.store_instructions]), single === true ? 'Con cubiertos' : single === false ? 'Sin cubiertos' : '']),
+    // Programado: cuándo lo quiere el cliente (solo para avisar en Caja; no cambia cómo se acepta)
+    scheduledFor: o.scheduled_order_target_delivery_time_range?.start_time ? new Date(o.scheduled_order_target_delivery_time_range.start_time) : null,
   };
 }
 
@@ -320,7 +327,7 @@ function mapLegacyOrder(u) {
     const alerg = allergyText(i);
     if (alerg) allergy = true;
     // Las alergias van primero: son lo último que debe cortarse
-    const notes = [alerg && `ALERGIA: ${alerg}`, ...mods, i.special_instructions].filter(Boolean).join(' · ').slice(0, 200);
+    const notes = joinNotes([alerg && `ALERGIA: ${alerg}`, ...mods, i.special_instructions]);
     const picked = (i.selected_modifier_groups || []).flatMap((g) => (g.selected_items || []).map((s) => ({ id: String(s.id || ''), quantity: Number(s.quantity) || 1 })));
     return { foodId: null, uberId: i.id ? String(i.id) : null, picked, name: i.title || 'Producto', price: money(i.price?.unit_price) ?? 0, quantity: Number(i.quantity) || 1, notes };
   });
@@ -341,7 +348,7 @@ function mapLegacyOrder(u) {
     type: u.type || null,
     readyAt: u.estimated_ready_for_pickup_at ? new Date(u.estimated_ready_for_pickup_at) : null, // lo mejor que dice Uber de cuándo se recoge
     allergy,
-    notes: [u.cart?.special_instructions ?? u.special_instructions, utensils(u)].filter(Boolean).join(' · ').slice(0, 200),
+    notes: joinNotes([...unique([u.cart?.special_instructions, u.special_instructions]), utensils(u)]),
   };
 }
 
@@ -412,6 +419,7 @@ async function ingestOrder(storeId, orderId, { scheduled = false } = {}) {
       type: m.type,
       allergy: m.allergy,
       scheduled,
+      scheduledFor: m.scheduledFor || null,
       readyAt: m.readyAt,
       state: 'awaiting',
       receivedAt: now,
@@ -456,9 +464,16 @@ async function cancelFromUber(orderId) {
  * Pedido programado: se acepta dos veces. Al llegar su hora Uber manda otro `orders.notification` y hay que volver a aceptarlo
  * (si no, Uber lo cancela a los 11.5 minutos). Lo dejamos otra vez «esperando respuesta».
  */
-async function reopenScheduled(orderId) {
+async function reopenIfOfferedAgain(orderId) {
   const order = await db.GetOrderByExternal('uber', orderId);
-  if (!order || order.external?.state !== 'scheduled' || order.status === 'cancelled') return null;
+  if (!order || order.status === 'cancelled') return null;
+  if (order.external?.state !== 'scheduled') {
+    // Con el comportamiento «legacy» de Uber los programados llegan solo como `orders.notification`: si ya estaba aceptado, se
+    // reabre únicamente cuando Uber dice que lo está ofreciendo otra vez (un reintento del aviso sale ACCEPTED y no hace nada)
+    if (order.external?.state !== 'accepted' || isClosed(order)) return null;
+    const st = await fetchStatus(orderId).catch(() => null);
+    if (st?.state !== 'OFFERED') return null;
+  }
   const now = new Date();
   return db.UpdateOrder(
     order.id,
@@ -528,10 +543,22 @@ async function syncOrder(order) {
   return applyCourier(order, st.courier, { sync: st });
 }
 
+// La documentación de Uber nombra algunos avisos de dos maneras (guía en singular, openapi en plural): se atienden las dos
+const EVENT_ALIASES = {
+  'order.notification': 'orders.notification',
+  'order.scheduled.notification': 'orders.scheduled.notification',
+  'order.fulfillment_issues.resolved': 'orders.fulfillment_issues.resolved',
+  'order.failed': 'orders.failure',
+  'order.failure': 'orders.failure',
+  'order.cancel': 'orders.cancel',
+  'orders.cancelled': 'orders.cancel',
+  'order.release': 'orders.release',
+};
+
 /** Atiende un aviso de Uber y dice qué pasó: { eventType, orderId, storeId, tenantId, outcome: 'ok' | 'ignored', detail }. */
 async function handleEvent(ev) {
   // El aviso del repartidor trae el pedido y la tienda en otros campos (order_id, store_id)
-  const info = { eventType: ev?.event_type || 'desconocido', orderId: ev?.meta?.resource_id || ev?.meta?.order_id || null, storeId: ev?.meta?.user_id || ev?.meta?.store_id || null };
+  const info = { eventType: EVENT_ALIASES[ev?.event_type] || ev?.event_type || 'desconocido', orderId: ev?.meta?.resource_id || ev?.meta?.order_id || null, storeId: ev?.meta?.user_id || ev?.meta?.store_id || null };
   if (!info.orderId) return { ...info, outcome: 'ignored', detail: 'sin pedido' };
   if (info.eventType === 'delivery.state_changed') {
     const order = await db.GetOrderByExternal('uber', info.orderId);
@@ -553,7 +580,7 @@ async function handleEvent(ev) {
     return o ? { ...info, tenantId: o.tenantId, outcome: 'ok', detail: 'el cliente respondió por el producto agotado' } : { ...info, outcome: 'ignored', detail: 'pedido desconocido o ya terminado' };
   }
   if (info.eventType === 'orders.notification') {
-    const again = await reopenScheduled(info.orderId);
+    const again = await reopenIfOfferedAgain(info.orderId);
     if (again) return { ...info, tenantId: again.tenantId, outcome: 'ok', detail: 'pedido programado: hay que aceptarlo otra vez' };
   }
   if (info.eventType === 'orders.customer_order_edit') {
@@ -565,7 +592,7 @@ async function handleEvent(ev) {
     const r = await ingestOrder(info.storeId, info.orderId, { scheduled: info.eventType === 'orders.scheduled.notification' });
     return r.order ? { ...info, tenantId: r.order.tenantId, outcome: 'ok' } : { ...info, outcome: 'ignored', detail: r.skipped };
   }
-  if (['orders.cancel', 'orders.cancelled', 'orders.failure'].includes(info.eventType)) {
+  if (['orders.cancel', 'orders.failure'].includes(info.eventType)) {
     const o = await cancelFromUber(info.orderId);
     return o ? { ...info, tenantId: o.tenantId, outcome: 'ok' } : { ...info, outcome: 'ignored', detail: 'pedido desconocido o ya cancelado' };
   }
